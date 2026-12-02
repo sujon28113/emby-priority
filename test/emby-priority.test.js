@@ -421,3 +421,31 @@ test("10. Credential redaction and config helpers never leak secrets", async () 
   assert.equal(resolved.ok, true);
   assert.equal(resolved.userId, TEST_USER_ID);
 });
+
+test("11. Duplicate library items with identical technical fingerprint collapse to 1 stream while distinct qualities stay", () => {
+  const { deduplicateAndSortStreams } = require("../lib/commonClient");
+  const baseInfo = {
+    qualityTag: "1080p",
+    resolutionDimensions: "1920x816",
+    hdrTag: null,
+    videoTag: "HEVC 10bit",
+    isRemux: false,
+    audioTag: "AAC 7.1",
+    container: "MKV",
+    bitrate: 3500000,
+    size: 4476846492,
+    filename: "Movie.1080p.mkv",
+    supportsDirectPlay: true
+  };
+
+  const streams = [
+    { mediaSourceId: "ms_1", directPlayUrl: "https://e/1", subtitles: [], mediaInfo: { ...baseInfo } },
+    { mediaSourceId: "ms_2", directPlayUrl: "https://e/2", subtitles: [{ id: "s1", lang: "eng", url: "https://e/s1" }], mediaInfo: { ...baseInfo } },
+    { mediaSourceId: "ms_3", directPlayUrl: "https://e/3", subtitles: [], mediaInfo: { ...baseInfo, qualityTag: "720p", resolutionDimensions: "1280x544", size: 1135437304 } }
+  ];
+
+  const result = deduplicateAndSortStreams(streams);
+  assert.equal(result.length, 2);
+  assert.equal(result[0].mediaSourceId, "ms_2"); // Same specs -> prefers entry with subtitles
+  assert.equal(result[1].mediaSourceId, "ms_3"); // Distinct 720p version preserved
+});
