@@ -1,409 +1,248 @@
 /**
- * StreamBridge – Emby → Stremio addon
- * Full Express server with parameterised manifest + stream routes
- * User data is embedded in the URL path as a base64-url string.
+ * Emby Priority – Read-only Emby to Stremio/Nuvio addon
+ * Lightweight Express server with server-side credential configuration.
  */
 
-const express      = require("express");
-const path         = require("path");
-const cors         = require("cors");
-const rateLimit    = require("express-rate-limit");
-const axios        = require("axios");
-const embyClient   = require("./lib/embyClient");
-// const { redactServerUrl } = require("./lib/redact");
+const express = require("express");
+const path = require("path");
+const cors = require("cors");
+const rateLimit = require("express-rate-limit");
+const embyClient = require("./lib/embyClient");
+const { loadConfig } = require("./lib/config");
+const { shouldFilterStream } = require("./lib/commonClient");
+const { redactSecrets } = require("./lib/redact");
 const { version } = require("./package.json");
-// JELLYFIN: Jellyfin client import commented out for future Jellyfin support
-// const jellyfinClient = require("./lib/jellyfinClient");
-require("dotenv").config();
 
-const PORT = process.env.PORT || 7000;
-const app  = express();
-app.set("trust proxy", 1);
+require("dotenv").config({ quiet: true });
 
-app.use(cors());
-app.use(express.static(path.join(__dirname, "public")));
+const ADDON_ID = "org.embypriority.nuvio";
+const ADDON_NAME = "Emby Priority";
+const ADDON_DESCRIPTION = "Access movies and TV shows from your connected Emby media server.";
 
-const embyAuthLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 5,
-  message: { err: "Too many attempts. Try again later." },
-  standardHeaders: true,
-  legacyHeaders: false
-});
-
-app.use(express.json({ limit: "2kb" }));
-
-app.post("/api/get-emby-tokens", embyAuthLimiter, async (req, res) => {
-  const serverUrl = typeof req.body?.serverUrl === "string" ? req.body.serverUrl.trim() : "";
-  const username  = typeof req.body?.username === "string" ? req.body.username : "";
-  const password  = typeof req.body?.password === "string" ? req.body.password : "";
-
-  if (!serverUrl || !username) {
-    return res.status(400).json({ err: "serverUrl and username are required" });
-  }
-
-  const normalizedUrl = serverUrl.replace(/\/+$/, "");
-  if (!normalizedUrl.startsWith("http://") && !normalizedUrl.startsWith("https://")) {
-    return res.status(400).json({ err: "URL must start with http:// or https://" });
-  }
-
-  const authUrl = `${normalizedUrl}/Users/AuthenticateByName`;
-  try {
-    const ax = await axios({
-      method: "POST",
-      url: authUrl,
-      headers: {
-        "Content-Type": "application/json",
-        "X-Emby-Authorization": `MediaBrowser Client="StreamBridge", Device="WebHelper", DeviceId="webhelper", Version="${version}"`
-      },
-      data: { Username: username, Pw: password || "" },
-      timeout: 5000,
-      validateStatus: () => true
-    });
-
-    if (ax.status !== 200) {
-      const msg = ax.data?.Message || ax.data?.message || `HTTP ${ax.status}`;
-      return res.status(400).json({ err: msg });
+function buildManifest(config, req = null) {
+  let assetBase = "";
+  if (req && typeof req.get === "function") {
+    const host = req.get("host");
+    if (host) {
+      const proto = req.get("x-forwarded-proto") || req.protocol || "https";
+      assetBase = `${proto.split(",")[0].trim()}://${host}`;
     }
-
-    const data = ax.data;
-    const userId = data?.User?.Id;
-    const accessToken = data?.AccessToken;
-    const serverId = data?.ServerId;
-
-    if (!userId || !accessToken) {
-      return res.status(502).json({ err: "Invalid response from server" });
-    }
-
-    return res.json({
-      Id: userId,
-      AccessToken: accessToken,
-      ServerId: serverId != null ? serverId : undefined
-    });
-  } catch (e) {
-    const msg = e?.response?.data?.Message || e?.response?.data?.message || e?.code || e?.message || "Request failed";
-    return res.status(502).json({ err: String(msg) });
-  }
-});
-
-app.post("/api/get-emby-playlists", embyAuthLimiter, async (req, res) => {
-  const serverUrl   = typeof req.body?.serverUrl === "string" ? req.body.serverUrl.trim() : "";
-  const userId      = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
-  const accessToken = typeof req.body?.accessToken === "string" ? req.body.accessToken.trim() : "";
-
-  if (!serverUrl || !userId || !accessToken) {
-    return res.status(400).json({ err: "serverUrl, userId, and accessToken are required" });
   }
 
-  const normalizedUrl = serverUrl.replace(/\/+$/, "");
-  if (!normalizedUrl.startsWith("http://") && !normalizedUrl.startsWith("https://")) {
-    return res.status(400).json({ err: "URL must start with http:// or https://" });
-  }
-
-  try {
-    const ax = await axios({
-      method: "GET",
-      url: `${normalizedUrl}/Users/${encodeURIComponent(userId)}/Items`,
-      params: {
-        IncludeItemTypes: "Playlist",
-        Recursive: true
-      },
-      headers: {
-        "X-Emby-Token": accessToken
-      },
-      timeout: 8000
-    });
-
-    const items = ax.data?.Items || [];
-    const playlists = items.map(p => ({
-      id: String(p.Id),
-      name: p.Name
-    }));
-
-    return res.json({ playlists });
-  } catch (e) {
-    const msg = e?.response?.data?.Message || e?.response?.data?.message || e?.message || "Failed to fetch playlists";
-    return res.status(e?.response?.status || 502).json({ err: String(msg) });
-  }
-});
-
-// ──────────────────────────────────────────────────────────────────────────
-// Helper: build a naked manifest (no user-specific data yet)
-// ──────────────────────────────────────────────────────────────────────────
-function baseManifest () {
   return {
-    id      : "org.streambridge.embyresolver",
+    id: ADDON_ID,
     version,
-    name    : "StreamBridge: Emby to Stremio",
-    description:
-      "Stream media from your Emby server using IMDb/TMDB/Tvdb/Anidb IDs.",
-    logo    : "/logo.svg",
-    icon    : "/logo.svg",
-    catalogs : [],
+    name: ADDON_NAME,
+    description: ADDON_DESCRIPTION,
+    logo: `${assetBase}/logo.svg`,
+    icon: `${assetBase}/logo.svg`,
+    catalogs: [],
     resources: [
-      { name: "stream",
+      {
+        name: "stream",
         types: ["movie", "series"],
-        idPrefixes: ["tt", "imdb:", "tmdb:"] },
-      { name: "player",
-        types: ["movie", "series"],
-        idPrefixes: ["tt", "imdb:", "tmdb:"] },
-      { name: "library",
-        types: ["movie", "series"],
-        idPrefixes: ["tt", "imdb:", "tmdb:"] }
+        idPrefixes: ["tt", "imdb:", "tmdb:", "tvdb:", "anidb:"]
+      }
     ],
     types: ["movie", "series"],
-    behaviorHints: { configurable: true, configurationRequired: true },
-    config: [
-      { key: "serverUrl",   type: "text", title: "Server URL (Emby)",  required: true },
-      { key: "userId",      type: "text", title: "User ID",     required: true },
-      { key: "accessToken", type: "text", title: "Access Token", required: true }
-    ]
+    behaviorHints: {
+      configurable: !config.configured,
+      configurationRequired: !config.configured
+    }
   };
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Helper: decode the cfg string into an object with defaults for backward compatibility
-// ──────────────────────────────────────────────────────────────────────────
-function decodeCfg(str) {
-  const cfg = JSON.parse(Buffer.from(str, "base64url").toString("utf8"));
-  
-  // Normalize serverUrl: remove trailing slash to prevent double slashes in API calls
-  if (cfg.serverUrl) {
-    cfg.serverUrl = cfg.serverUrl.replace(/\/+$/, '');
-  }
-  
-  // Set defaults for new features to maintain backward compatibility
-  // If these fields don't exist, use sensible defaults
-  if (!cfg.serverType) cfg.serverType = 'emby'; // Default: Emby for backward compatibility
-  if (cfg.showServerName === undefined) cfg.showServerName = false; // Default: hide server name
-  if (!cfg.streamName) {
-    // Default stream name based on server type
-    cfg.streamName = cfg.serverType === 'jellyfin' ? 'Jellyfin' : 'Emby';
-  }
-  if (!cfg.hideStreamTypes) cfg.hideStreamTypes = []; // Default: show all stream types
-  if (cfg.syncPlayback === undefined) cfg.syncPlayback = true; // Default: scrobble playback to Emby
-  if (cfg.syncWatched === undefined) cfg.syncWatched = true;   // Default: sync watched/unwatched
-  if (cfg.syncFavorites === undefined) cfg.syncFavorites = false; // Default: do not alter favorites unless opted in
-  if (cfg.syncPlaylist === undefined) cfg.syncPlaylist = false;   // Default: do not alter playlists unless opted in
-  if (!cfg.playlistMode) cfg.playlistMode = 'separate';
-  if (!cfg.moviePlaylistName) cfg.moviePlaylistName = 'Stremio Movies';
-  if (!cfg.seriesPlaylistName) cfg.seriesPlaylistName = 'Stremio Shows';
-  if (!cfg.moviePlaylistId) cfg.moviePlaylistId = '';
-  if (!cfg.seriesPlaylistId) cfg.seriesPlaylistId = '';
-  
-  return cfg;
+function createApp(options = {}) {
+  const getConfig = typeof options.getConfig === "function"
+    ? options.getConfig
+    : () => loadConfig(process.env);
+
+  const client = options.embyClient || embyClient;
+  const app = express();
+
+  app.disable("x-powered-by");
+  app.set("trust proxy", 1);
+  app.use(cors({ origin: "*", methods: ["GET", "HEAD", "OPTIONS"] }));
+  app.use(express.static(path.join(__dirname, "public"), { maxAge: "1h" }));
+
+  const healthLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 30,
+    message: { error: "Too many health check requests. Try again shortly." },
+    standardHeaders: true,
+    legacyHeaders: false
+  });
+
+  app.get(["/", "/configure"], (_req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.sendFile(path.join(__dirname, "public", "configure.html"));
+  });
+
+  app.get("/manifest.json", (req, res) => {
+    const cfg = getConfig();
+    res.set("Cache-Control", "public, max-age=300");
+    res.json(buildManifest(cfg, req));
+  });
+
+  app.get("/stream/:type/:id.json", async (req, res) => {
+    const cfg = getConfig();
+    const { type, id } = req.params;
+
+    if (!["movie", "series"].includes(type)) {
+      res.set("Cache-Control", "no-store");
+      res.set("X-Emby-Priority-Status", "unsupported_type");
+      return res.json({ streams: [] });
+    }
+
+    if (!cfg.configured) {
+      res.set("Cache-Control", "no-store");
+      res.set("X-Emby-Priority-Status", "unconfigured");
+      return res.json({ streams: [] });
+    }
+
+    try {
+      const result = await client.getStreamDetailed(id, cfg, type);
+      const streamName = cfg.streamName || result.serverDisplayName || "Emby";
+      const hideTypes = cfg.hideStreamTypes || [];
+
+      const streams = (result.streams || [])
+        .filter(s => s.directPlayUrl)
+        .filter(s => !shouldFilterStream(s, hideTypes))
+        .map(s => ({
+          name: streamName,
+          description: s.streamDescription || s.qualityTitle || "Direct Play",
+          url: s.directPlayUrl,
+          behaviorHints: {
+            filename: s.mediaInfo?.filename ?? undefined,
+            videoSize: s.mediaInfo?.size ?? undefined,
+            notWebReady: true,
+            bingeGroup: `${streamName}-${(s.qualityTitle || "Direct Play").trim()}`
+          },
+          subtitles: cfg.includeSubtitles === false ? [] : (s.subtitles || [])
+        }));
+
+      res.set("X-Emby-Priority-Status", result.status || (streams.length > 0 ? "ok" : "not_found"));
+
+      if (streams.length > 0) {
+        res.set("Cache-Control", "private, max-age=120");
+      } else {
+        res.set("Cache-Control", "no-store");
+      }
+
+      if (!result.ok && result.errorMessage) {
+        const safeErr = redactSecrets(result.errorMessage, [cfg.accessToken, cfg.serverUrl]);
+        console.warn(`[stream] ${type} ${id} -> ${result.status}: ${safeErr}`);
+      }
+
+      return res.json({ streams });
+    } catch (err) {
+      const safeErr = redactSecrets(err, [cfg.accessToken, cfg.serverUrl]);
+      console.error(`[stream] unexpected error: ${safeErr}`);
+      res.set("Cache-Control", "no-store");
+      res.set("X-Emby-Priority-Status", "error");
+      return res.json({ streams: [] });
+    }
+  });
+
+  app.get("/health", healthLimiter, async (req, res) => {
+    const cfg = getConfig();
+    res.set("Cache-Control", "no-store");
+
+    const payload = {
+      status: cfg.configured ? "ok" : "unconfigured",
+      addon: ADDON_NAME,
+      id: ADDON_ID,
+      version,
+      readOnly: !cfg.enableSyncWrites,
+      configured: cfg.configured
+    };
+
+    if (req.query.checkEmby === "true" || req.query.checkEmby === "1") {
+      const check = await client.validateConnection(cfg);
+      payload.emby = {
+        ok: check.ok,
+        serverName: check.serverName || null,
+        displayName: check.displayName || null,
+        embyVersion: check.embyVersion || null,
+        canAccessLibrary: Boolean(check.canAccessLibrary),
+        errorCode: check.errorCode || null,
+        errorMessage: check.errorMessage
+          ? redactSecrets(check.errorMessage, [cfg.accessToken, cfg.serverUrl])
+          : null
+      };
+
+      if (!check.ok) {
+        const httpStatus = check.errorCode === "AUTH_ERROR"
+          ? 401
+          : (check.errorCode === "TIMEOUT" ? 504 : 503);
+        payload.status = "degraded";
+        return res.status(httpStatus).json(payload);
+      }
+    }
+
+    return res.status(cfg.configured ? 200 : 503).json(payload);
+  });
+
+  // Explicitly disable URL-embedded credential routes and write-sync routes
+  app.get(["/:cfg/manifest.json", "/:cfg/stream/:type/:id.json", "/:cfg/configure"], (_req, res) => {
+    res.set("Cache-Control", "no-store");
+    return res.status(410).json({
+      err: "URL-embedded configuration is disabled for security. Use /manifest.json with server-side environment variables."
+    });
+  });
+
+  app.get([
+    "/:cfg/player/:type/:videoID/:extraArgs.json",
+    "/:cfg/player/:type/:videoID.json",
+    "/:cfg/library/:type/:id/:extraArgs.json",
+    "/:cfg/library/:type/:id.json",
+    "/player/:type/:videoID/:extraArgs.json",
+    "/player/:type/:videoID.json",
+    "/library/:type/:id/:extraArgs.json",
+    "/library/:type/:id.json"
+  ], (_req, res) => {
+    res.set("Cache-Control", "no-store");
+    return res.status(403).json({
+      success: false,
+      err: "Write sync operations are disabled in read-only mode."
+    });
+  });
+
+  return app;
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Helper: check if a stream should be filtered based on hideStreamTypes config
-// Returns true if the stream matches ANY of the selected types to hide
-// ──────────────────────────────────────────────────────────────────────────
-function shouldFilterStream(stream, hideStreamTypes) {
-  if (!hideStreamTypes || hideStreamTypes.length === 0) return false;
-  
-  const mediaInfo = stream.mediaInfo || {};
-  const qualityTag = mediaInfo.qualityTag || '';
-  const hdrTag = mediaInfo.hdrTag || '';
-  
-  // Check for 4K streams
-  if (hideStreamTypes.includes('4K')) {
-    if (qualityTag.includes('4K') || qualityTag === '2160p') {
-      return true;
-    }
-  }
-  
-  // Check for 1080p streams
-  if (hideStreamTypes.includes('1080p')) {
-    if (qualityTag === '1080p') {
-      return true;
-    }
-  }
-  
-  // Check for Dolby Vision (DV)
-  if (hideStreamTypes.includes('DV')) {
-    if (hdrTag === 'DV' || hdrTag === 'DolbyVision') {
-      return true;
-    }
-  }
-  
-  // Check for HDR tags (any HDR variant: HDR10, HDR10+, HLG, DV, etc.)
-  if (hideStreamTypes.includes('HDR')) {
-    if (hdrTag && (hdrTag.includes('HDR') || hdrTag === 'HLG' || hdrTag === 'DV' || hdrTag === 'DolbyVision')) {
-      return true;
-    }
-  }
-  
-  return false;
-}   
+function startServer() {
+  const port = process.env.PORT || 7000;
+  const app = createApp();
+  const server = app.listen(port, () => {
+    const cfg = loadConfig(process.env);
+    console.log(`Emby Priority v${version} listening on port ${port} (configured=${cfg.configured}, readOnly=${!cfg.enableSyncWrites})`);
+  });
 
-// ──────────────────────────────────────────────────────────────────────────
-// Parameterised MANIFEST route  →  /<cfg>/manifest.json
-//     <cfg> is a base64-url-encoded JSON blob with {serverUrl,userId,accessToken}
-// ──────────────────────────────────────────────────────────────────────────
-app.get("/:cfg/manifest.json", (req, res) => {
-  const cfgString = req.params.cfg;
-  let cfg;
-  try {
-    cfg = decodeCfg(cfgString);    
-  } catch (err) {
-    return res.status(400).json({ err: "Bad config in URL", details: err.message });
-  }
+  const shutdown = (signal) => {
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    server.close(() => {
+      embyClient.closeHttpAgents();
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 5000).unref();
+  };
 
-  const mf = baseManifest();
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
 
-  if (!mf) {
-    return res.status(500).json({ err: "Server error: Failed to generate base manifest object." });
-  }
+  return server;
+}
 
-  mf.id += "." + cfgString.slice(0, 8); 
+if (require.main === module) {
+  startServer();
+}
 
-  // Conditionally show server name based on config (defaults to false - server name hidden by default)
-  if (cfg.showServerName === true) {
-    const serverHostname = (cfg && cfg.serverUrl) ? cfg.serverUrl.replace(/^https?:\/\//, "") : "Unknown Server";
-    mf.name += ` (${serverHostname})`;
-  }
-  mf.behaviorHints.configurationRequired = false;
-
-  res.json(mf);
-});
-
-// ──────────────────────────────────────────────────────────────────────────
-// STREAM route  →  /<cfg>/stream/<type>/<id>.json
-// ──────────────────────────────────────────────────────────────────────────
-app.get("/:cfg/stream/:type/:id.json", async (req, res) => {
-  let cfg;
-  try {
-    cfg = decodeCfg(req.params.cfg);
-  } catch {
-    return res.json({ streams: [] });
-  }
-
-  const { id } = req.params;
-  if (!cfg.serverUrl || !cfg.userId || !cfg.accessToken)
-    return res.json({ streams: [] });
-
-  try {
-    // JELLYFIN: Always use Emby client - Jellyfin support commented out for future
-    // Select the appropriate client based on serverType (defaults to 'emby' for backward compatibility)
-    // const client = cfg.serverType === 'jellyfin' ? jellyfinClient : embyClient;
-    const client = embyClient;
-    const raw = await client.getStream(id, cfg);
-    
-    // Get custom stream name from config (defaults based on server type)
-    const streamName = cfg.streamName || (cfg.serverType === 'jellyfin' ? 'Jellyfin' : 'Emby');
-    
-    // Get hideStreamTypes from config (defaults to empty array for backward compatibility)
-    const hideStreamTypes = cfg.hideStreamTypes || [];
-         
-    const streams = (raw || [])
-      .filter(s => s.directPlayUrl)
-      .filter(s => !shouldFilterStream(s, hideStreamTypes)) // Filter based on user preferences
-      .map(s => {
-        // Build behaviorHints with enriched data
-        const behaviorHints = {
-          filename: s.mediaInfo?.filename ?? undefined,
-          videoSize: s.mediaInfo?.size ?? undefined,
-          notWebReady: true, // Default to true for safety
-          bingeGroup: `${streamName}-${(s.qualityTitle || "Direct Play").trim()}` // Same stream name+quality = consistent auto-play across episodes
-        };
-        
-        return {
-          name: streamName, // Use custom stream name from config
-          description: s.streamDescription || s.qualityTitle || "Direct Play", // Full detailed technical information
-          url: s.directPlayUrl,
-          behaviorHints: behaviorHints,
-          subtitles: (cfg.includeSubtitles === false) ? [] : (s.subtitles || []) // Include subtitles unless user opted out
-        };
-      });
-    // Set cache based on whether streams were found (private ensures intermediate proxies never cache responses containing user API keys)
-    if (streams.length > 0) {
-      res.set('Cache-Control', 'private, max-age=120');  // Cache for 2 minutes when streams exist
-    } else {
-      res.set('Cache-Control', 'no-cache');  // Don't cache empty results
-    }
-
-    res.json({ streams });
-  } catch {
-    res.json({ streams: [] });
-  }
-});
-
-// ──────────────────────────────────────────────────────────────────────────
-// PLAYER route  →  /:cfg/player/:type/:videoID/:extraArgs.json
-// ──────────────────────────────────────────────────────────────────────────
-app.get(["/:cfg/player/:type/:videoID/:extraArgs.json", "/:cfg/player/:type/:videoID.json"], async (req, res) => {
-  res.set("Cache-Control", "no-store");
-
-  let cfg;
-  try {
-    cfg = decodeCfg(req.params.cfg);
-  } catch {
-    return res.json({ success: false });
-  }
-
-  const { videoID, extraArgs, type } = req.params;
-  if (!cfg.serverUrl || !cfg.userId || !cfg.accessToken || !videoID) {
-    return res.json({ success: false });
-  }
-
-  try {
-    const result = await embyClient.handlePlayerEvent(videoID, extraArgs || "", cfg, type);
-    res.json(result || { success: true });
-  } catch {
-    res.json({ success: false });
-  }
-});
-
-// ──────────────────────────────────────────────────────────────────────────
-// LIBRARY route  →  /:cfg/library/:type/:id/:extraArgs.json
-// ──────────────────────────────────────────────────────────────────────────
-app.get(["/:cfg/library/:type/:id/:extraArgs.json", "/:cfg/library/:type/:id.json"], async (req, res) => {
-  res.set("Cache-Control", "no-store");
-
-  let cfg;
-  try {
-    cfg = decodeCfg(req.params.cfg);
-  } catch {
-    return res.json({ success: false });
-  }
-
-  const { id, extraArgs, type } = req.params;
-  if (!cfg.serverUrl || !cfg.userId || !cfg.accessToken || !id) {
-    return res.json({ success: false });
-  }
-
-  try {
-    const result = await embyClient.handleLibraryEvent(id, extraArgs || "", cfg, type);
-    res.json(result || { success: true });
-  } catch {
-    res.json({ success: false });
-  }
-});
-
-// ──────────────────────────────────────────────────────────────────────────
-// FALLBACK manifest for users who hit /manifest.json with no cfg
-//     (Stremio will show its built-in config form)
-// ──────────────────────────────────────────────────────────────────────────
-app.get("/manifest.json", (_req, res) => {
-  const mf = baseManifest();
-  if (!mf) {
-    return res.status(500).json({ err: "Server error: Failed to generate base manifest object." });
-  }
-  res.json(mf);
-});
-
-// ──────────────────────────────────────────────────────────────────────────
-// CONFIGURE route  →  /configure
-// ──────────────────────────────────────────────────────────────────────────
-app.get("/configure", (_req, res) =>
-  res.sendFile(path.join(__dirname, "public", "configure.html")));
-
-app.get("/:cfg/configure", (req, res) => {
-  res.sendFile(path.join(__dirname, "public", "configure.html"));
-});
-// ──────────────────────────────────────────────────────────────────────────
-// Start the server
-// ──────────────────────────────────────────────────────────────────────────
-app.listen(PORT, () =>
-  console.log(`🚀  StreamBridge up at http://localhost:${PORT}/<cfg>/manifest.json`)
-);
+module.exports = {
+  ADDON_ID,
+  ADDON_NAME,
+  ADDON_DESCRIPTION,
+  buildManifest,
+  createApp,
+  startServer
+};
