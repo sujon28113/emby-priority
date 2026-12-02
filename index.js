@@ -22,8 +22,9 @@ const ADDON_DESCRIPTION = "Access movies and TV shows from your connected Emby m
 function buildManifest(config, req = null) {
   let assetBase = "";
   if (req && typeof req.get === "function") {
-    const host = req.get("host");
-    if (host) {
+    const forwardedHost = req.get("x-forwarded-host");
+    const host = (forwardedHost || req.get("host") || "").split(",")[0].trim();
+    if (host && host.includes(".")) {
       const proto = req.get("x-forwarded-proto") || req.protocol || "https";
       assetBase = `${proto.split(",")[0].trim()}://${host}`;
     }
@@ -80,7 +81,7 @@ function createApp(options = {}) {
 
   app.get("/manifest.json", (req, res) => {
     const cfg = getConfig();
-    res.set("Cache-Control", "public, max-age=300");
+    res.set("Cache-Control", cfg.configured ? "public, max-age=300" : "no-store");
     res.json(buildManifest(cfg, req));
   });
 
